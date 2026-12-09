@@ -13,7 +13,8 @@ from cosmos.constants import _DBT_STARTUP_EVENTS_XCOM_KEY, AIRFLOW_VERSION
 from cosmos.listeners.dag_run_listener import EventStatus
 from cosmos.log import get_logger
 from cosmos.operators._watcher.state import (
-    PRODUCER_FINAL_STATES,
+    PRODUCER_NO_DBT_NODE_STATUS_STATES,
+    PRODUCER_TERMINAL_STATES,
     ProducerTaskState,
     build_producer_state_fetcher,
     get_compiled_sql_xcom_key,
@@ -36,6 +37,7 @@ class WatcherEventReason(str, Enum):
 
     NODE_FAILED = "node_failed"
     PRODUCER_FAILED = "producer_failed"
+    # Also sent when the producer task ends upstream_failed or removed (see PRODUCER_NO_DBT_NODE_STATUS_STATES).
     PRODUCER_SKIPPED = "producer_skipped"
     NODE_NOT_RUN = "node_not_run"
 
@@ -56,6 +58,9 @@ class WatcherTrigger(BaseTrigger):
         # used because both SUBPROCESS and DBT_RUNNER now push the same *_status
         # XCom keys, so the trigger does not need to know the invocation mode.
         use_event: bool = True,  # noqa: ARG002
+        # True when dbt build does not execute this node (ephemeral, or empty SQL).
+        # The sensor sets it from the manifest node. Default False fails closed (#3251).
+        dbt_omits_node: bool = False,
     ):
         self.model_unique_id = model_unique_id
         self.producer_task_id = producer_task_id
@@ -64,6 +69,7 @@ class WatcherTrigger(BaseTrigger):
         self.map_index = map_index
         self.poke_interval = poke_interval
         self.is_test_sensor = is_test_sensor
+        self.dbt_omits_node = dbt_omits_node
         self._test_result_summary: TestResultSummary | None = None
 
     def serialize(self) -> tuple[str, dict[str, Any]]:
@@ -77,6 +83,7 @@ class WatcherTrigger(BaseTrigger):
                 "map_index": self.map_index,
                 "poke_interval": self.poke_interval,
                 "is_test_sensor": self.is_test_sensor,
+                "dbt_omits_node": self.dbt_omits_node,
             },
         )
 
@@ -217,7 +224,7 @@ class WatcherTrigger(BaseTrigger):
             # logging the full list. Also ensures we exit if producer finishes before
             # ever pushing _DBT_STARTUP_EVENTS_XCOM_KEY.
             producer_task_state = await self._get_producer_task_status()
-            if producer_task_state in PRODUCER_FINAL_STATES:
+            if producer_task_state in PRODUCER_TERMINAL_STATES:
                 return
 
             # Return if dbt node is in terminal state
@@ -250,6 +257,27 @@ class WatcherTrigger(BaseTrigger):
             event_data["test_result_summary"] = self._test_result_summary.to_dict()
         return event_data
 
+    def _node_not_run_event(self) -> dict[str, Any]:
+        """Event for a producer that succeeded without a status for this node.
+
+        Success only when dbt does not execute the node (ephemeral or empty SQL).
+        Any other missing status is a failure: the node was absent from the build (#3251).
+        """
+        if self.dbt_omits_node:
+            logger.info(
+                "The producer task '%s' succeeded without a status for node '%s'. "
+                "dbt does not run this node because it is ephemeral or its SQL is empty.",
+                self.producer_task_id,
+                self.model_unique_id,
+            )
+            return {"status": EventStatus.SUCCESS, "reason": WatcherEventReason.NODE_NOT_RUN}
+        logger.error(
+            "The producer task '%s' succeeded without a status for node '%s'. dbt was expected to run it.",
+            self.producer_task_id,
+            self.model_unique_id,
+        )
+        return {"status": EventStatus.FAILED, "reason": WatcherEventReason.NODE_NOT_RUN}
+
     async def run(self) -> AsyncIterator[TriggerEvent]:
         logger.info("Starting WatcherTrigger for model: %s", self.model_unique_id)
         await self._log_startup_events()
@@ -279,22 +307,24 @@ class WatcherTrigger(BaseTrigger):
                 )
                 yield TriggerEvent({"status": EventStatus.FAILED, "reason": WatcherEventReason.PRODUCER_FAILED})  # type: ignore[no-untyped-call]
                 return
-            elif producer_task_state == ProducerTaskState.SKIPPED:
+            elif producer_task_state in PRODUCER_NO_DBT_NODE_STATUS_STATES:
                 logger.info(
-                    "Watcher producer task '%s' was skipped (e.g. retry). "
-                    "Consumer will fall back to running dbt for node '%s'.",
+                    "Watcher producer task '%s' ended in state '%s' without a dbt node status for '%s'. "
+                    "Consumer will fall back to running dbt for it.",
                     self.producer_task_id,
+                    producer_task_state,
                     self.model_unique_id,
                 )
-                yield TriggerEvent({"status": EventStatus.FAILED, "reason": WatcherEventReason.PRODUCER_SKIPPED})  # type: ignore[no-untyped-call]
+                yield TriggerEvent(  # type: ignore[no-untyped-call]
+                    {
+                        "status": EventStatus.FAILED,
+                        "reason": WatcherEventReason.PRODUCER_SKIPPED,
+                        "producer_state": str(producer_task_state),
+                    }
+                )
                 return
             elif producer_task_state == ProducerTaskState.SUCCESS and dbt_node_status is None:
-                logger.info(
-                    "The producer task '%s' succeeded. There is no information about the node '%s' execution.",
-                    self.producer_task_id,
-                    self.model_unique_id,
-                )
-                yield TriggerEvent({"status": EventStatus.SUCCESS, "reason": WatcherEventReason.NODE_NOT_RUN})  # type: ignore[no-untyped-call]
+                yield TriggerEvent(self._node_not_run_event())  # type: ignore[no-untyped-call]
                 return
 
             # Sleep briefly before re-polling
