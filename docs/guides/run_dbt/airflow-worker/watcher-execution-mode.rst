@@ -239,6 +239,12 @@ When the ``dbt build`` command run by ``DbtProducerWatcherOperator`` fails, it w
 The individual watcher tasks that subclass ``DbtConsumerWatcherSensor`` can retry the dbt command themselves, using the same behavior as ``ExecutionMode.LOCAL``.
 
 If a branch of the DAG fails, users can clear the status of a failed consumer task, including its downstream tasks, via the Airflow UI, and each of them will run in ``ExecutionMode.LOCAL``.
+A task whose node dbt skipped because of an upstream failure runs its dbt command on its first attempt, with or without
+``retries``. The exception is a task with ``retries`` when ``watcher_dbt_retry_queue`` is set: its first attempt fails
+and the retry runs the dbt command on that queue.
+
+This applies to any first attempt, not only after a clear. For example, when a source test fails and sources are not
+rendered, or when a user marks an upstream task as success, the task runs its dbt command instead of failing.
 
 **Producer retry behavior**
 
@@ -250,6 +256,18 @@ If a branch of the DAG fails, users can clear the status of a failed consumer ta
    Producer raises ``AirflowSkipException`` instead of returning success, and backs up XCom values
    to an Airflow Variable so consumer sensors can read model statuses from the first attempt
    (`#2559 <https://github.com/astronomer/astronomer-cosmos/pull/2559>`_).
+
+.. versionchanged:: 1.16.1
+   Consumer sensors whose node has a status no longer wait for a producer that is ``up_for_retry``, because its
+   retry only skips. They act as they do after that skip. A task whose node failed fails its first attempt and runs
+   its dbt command on its retry. A task whose node dbt skipped for an upstream failure runs its dbt command on its
+   first attempt (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
+   On its first attempt, a task whose node never reported a status still waits for the producer's retry, so the
+   producer's ``retry_delay`` remains a pause after a transient failure.
+   On Airflow 3.4 and newer all consumer sensors still wait for the producer's retry, because Airflow keeps XComs
+   per attempt and the statuses of the failed attempt cannot be read until the retry restores them.
+   `apache/airflow#79205 <https://github.com/apache/airflow/pull/79205>`_ proposes the Airflow change that would
+   lift this.
 
 When the ``DbtProducerWatcherOperator`` is triggered for a retry (``try_number > 1``), it raises
 ``AirflowSkipException`` instead of re-running the ``dbt build`` command. Before skipping, it restores
@@ -276,12 +294,23 @@ and later, the per-node backup uses the Airflow task store instead of a Variable
 7. On their own retry, failed consumers fall back to running dbt individually for their model
    (via ``_fallback_to_non_watcher_run``), behaving like ``ExecutionMode.LOCAL``.
 
+On Airflow older than 3.4, consumer sensors can read the statuses of the producer's failed attempt, so steps 5 to 7
+start as soon as the producer fails, without waiting for steps 3 and 4. A consumer whose node has no status still
+waits for them on its first attempt.
+
 **Important considerations:**
 
 - Users may configure ``retries`` freely on the producer task. On any retry attempt (``try_number > 1``),
   the producer gracefully skips execution — it will not re-run the ``dbt build`` command.
 - Retrying the producer (or clearing an entire TaskGroup) is safe and will not cause duplicate dbt builds.
-- During the retry of the sensor tasks, they will effectively run the corresponding dbt commands.
+- The exception is a producer that never ran, because a task upstream of it failed and the producer ended in
+  ``upstream_failed``. Its consumers fall back to running their own models. If you clear only that producer
+  (without its consumers) while they are still running, it runs its first attempt, a full ``dbt build``, and the
+  two can build the same model at the same time. Clear the producer together with its consumers, as the Airflow
+  UI does by default.
+- During the retry of the sensor tasks, they will effectively run the corresponding dbt commands. A sensor whose node
+  dbt skipped for an upstream failure runs it on its first attempt instead, for example a downstream task cleared
+  together with its failed upstream.
 
 The overall retry behavior will be further improved once `#1978 <https://github.com/astronomer/astronomer-cosmos/issues/1978>`_ is implemented.
 
@@ -350,7 +379,7 @@ Airflow 3.3 and later: backup in the task store
 .. versionchanged:: 1.16.0
 
 On Airflow 3.3 and later, with ``enable_watcher_reliable_retry`` left at ``True``, the producer keeps this
-backup in the Airflow `task store <https://cwiki.apache.org/confluence/display/AIRFLOW/AIP-103%3A+Task+State+Management>`_
+backup in the Airflow `task store <https://airflow.apache.org/blog/airflow-3.3.0/#-task--asset-state-store-aip-103-tasks-that-remember>`_
 instead of a Variable (`#2771 <https://github.com/astronomer/astronomer-cosmos/issues/2771>`_). This means:
 
 - The per-node backup writes make no secrets-backend calls. Every Variable write first looks the key up in each
@@ -431,6 +460,8 @@ In watcher execution mode there are three different "types" of tasks that are ex
 - Producer tasks: execute a ``dbt build`` for the dbt project being rendered and orchestrated with watcher execution mode
 - Consumer tasks: (first try) lightweight sensors that wait for the producer task to complete
 - Consumer tasks: (retries) executes a dbt command for a specific node, **only when there is failure for that node**
+- Consumer tasks: (first try, node skipped by dbt for an upstream failure) executes the dbt command for the node,
+  unless ``watcher_dbt_retry_queue`` is set and the task has a retry left
 
 Producer tasks typically require a high-memory worker to execute the ``dbt build`` command. On their first attempt, the consumer sensors require minimal CPU and memory resources. However, if these tasks retry, they execute the dbt command for the node, which may require significantly more resources.
 
@@ -573,8 +604,31 @@ were not run as individual tasks. Since ``TestBehavior.AFTER_EACH`` is the defau
 ``EmptyOperator`` tasks were injected as placeholders to ensure a seamless transition to the new mode.
 
 The ``TestBehavior.BUILD`` behavior is embedded in the producer ``DbtProducerWatcherOperator`` operator.
+Watcher mode has no build consumer, so ``on_warning_callback`` is not invoked for warnings from that
+build.
 
 The ``TestBehavior.NONE`` and ``TestBehavior.AFTER_ALL`` behave similarly to ``ExecutionMode.LOCAL``.
+``TestBehavior.AFTER_ALL`` renders one test task in the non-watcher mode (``local``, ``kubernetes`` or
+``gcp_gke``), which already honors ``on_warning_callback``.
+
+``on_warning_callback`` on an ``AFTER_EACH`` test task or a source freshness task runs when dbt reports
+a warning, and the task still succeeds. The callback receives the same ``test_names`` and
+``test_results`` context as in ``local`` mode. With ``InvocationMode.DBT_RUNNER`` (the default for
+``ExecutionMode.WATCHER``), a test warning's ``test_results`` entry is the dbt result message, for
+example ``Got 1 result, configured to warn if != 0``. Subprocess and Kubernetes producers read the
+warn-level line dbt prints when the test finishes, because the event that carries the result message
+is debug-level and is not on stdout. A source freshness warning uses the source name and
+``WARN freshness of <source>``, because ``sources.json`` has no message. ``dbt source freshness`` runs
+in the producer for ``ExecutionMode.WATCHER`` and in the source task itself for
+``ExecutionMode.WATCHER_KUBERNETES`` and ``ExecutionMode.WATCHER_GCP_GKE``.
+
+When an ``ExecutionMode.WATCHER`` test or source task is retried or cleared, it runs ``dbt test`` or
+``dbt source freshness`` for its node itself and calls ``on_warning_callback`` for the warnings of that run,
+with ``test_names`` and ``test_results`` read as in ``local`` mode. In ``ExecutionMode.WATCHER_KUBERNETES``
+and ``ExecutionMode.WATCHER_GCP_GKE``, a retried or cleared test task does not call the callback.
+
+As in ``local`` mode, an exception raised by ``on_warning_callback`` fails the task even though dbt
+succeeded. An Airflow retry of that task then runs dbt for its node again and calls the callback again.
 
 Apache Airflow® Datasets and Assets
 ++++++++++++++++++++++++++++++++++++
@@ -774,7 +828,7 @@ Asynchronous sensor execution
 +++++++++++++++++++++++++++++
 
 - Deferrable execution is currently supported only for dbt models, seeds and snapshots.
-- Deferrable execution applies only to the first task attempt (try number 1). For subsequent retries, the sensor falls back to synchronous execution.
+- A retry (try number 2 or later) runs its dbt command synchronously once the producer has stopped. While the producer is still running, a retry defers as the first attempt does.
 
 To disable asynchronous execution, set the ``deferrable`` flag to ``False`` in the ``operator_args``.
 
