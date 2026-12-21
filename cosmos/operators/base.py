@@ -29,12 +29,59 @@ except ImportError:  # pragma: no cover
 from airflow.utils.strings import to_boolean
 
 from cosmos import settings
+from cosmos.constants import DBT_PROJECT_FILENAME
 from cosmos.dbt.executable import get_system_dbt
 from cosmos.log import get_logger
+
+logger = get_logger(__name__)
 
 
 def _sanitize_xcom_key(file_path: str) -> str:
     return file_path.replace("/", "_").replace("\\", "_")
+
+
+def _dbt_project_name(project_dir: str | None) -> str | None:
+    """Return the ``name`` from ``dbt_project.yml``, or None when it cannot be read."""
+    if not project_dir:
+        return None
+    project_file = Path(project_dir) / DBT_PROJECT_FILENAME
+    try:
+        loaded = yaml.safe_load(project_file.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        logger.warning(
+            "Could not read the project name from %s (%s). Falling back to the project directory name to locate"
+            " the compiled SQL, which fails if the two differ.",
+            project_file,
+            exc,
+        )
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    name = loaded.get("name")
+    if isinstance(name, str) and name:
+        return name
+    return None
+
+
+def _async_run_sql_relative_path(project_dir: str | None, node_config: dict[str, Any], package_name: object) -> str:
+    """Path of this model's SQL under ``target/run``, as dbt writes it and the setup task uploads it.
+
+    dbt writes ``<package>/<original file path>``. For a model in the root project, ``<package>`` is
+    the ``name`` in ``dbt_project.yml``, which can differ from the project directory.
+    """
+    original_file_path = node_config.get("original_file_path")
+    resolved_package = package_name if isinstance(package_name, str) and package_name else None
+    if resolved_package is None:
+        resolved_package = _dbt_project_name(project_dir)
+    if original_file_path and resolved_package:
+        relative_model_path = Path(str(original_file_path).replace("\\", "/")).as_posix().lstrip("/")
+        return f"{resolved_package}/{relative_model_path}"
+
+    file_path = str(node_config["file_path"])
+    if not project_dir:
+        return file_path.lstrip("/")
+    project_dir_parent = str(Path(project_dir).parent)
+    return file_path.replace(project_dir_parent, "").lstrip("/")
 
 
 def resolve_templated_bool(value: bool | str | None) -> bool:

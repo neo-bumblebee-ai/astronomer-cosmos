@@ -16,7 +16,7 @@ Features
 
 Bug Fixes
 
-* Fix ``ExecutionMode.AIRFLOW_ASYNC`` model tasks not finding their compiled SQL when the project directory name differs from the ``name`` in ``dbt_project.yml``. The SQL is now looked up by the node's package name, by @neo-bumblebee-ai in #3279
+* Fix ``ExecutionMode.AIRFLOW_ASYNC`` model tasks not finding their compiled SQL when the project directory name differs from the ``name`` in ``dbt_project.yml``. This applies with and without the setup task (``enable_setup_async_task``). The SQL is now looked up by the node's package name, by @neo-bumblebee-ai in #3279
 
 1.16.1 (2026-12-17)
 -------------------

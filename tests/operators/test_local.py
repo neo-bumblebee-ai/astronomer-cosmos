@@ -4558,3 +4558,43 @@ def test_mapped_task_renders_templated_conn_id():
     mapped_operator.render_template_fields(context)
 
     assert context["task"].profile_config.profile_mapping.conn_id == "rendered_conn"
+
+
+def test_read_run_sql_from_target_dir_project_dir_differs_from_project_name(tmp_path):
+    """dbt writes run SQL under the dbt_project.yml name, not the project directory name (#3218)."""
+    project_dir = tmp_path / "simple"
+    tmp_project_dir = tmp_path / "tmp_clone"
+    run_sql = tmp_project_dir / "target/run/my_dbt_project/models/x.sql"
+    run_sql.parent.mkdir(parents=True)
+    run_sql.write_text("SELECT 1")
+
+    operator = DbtRunLocalOperator(task_id="test", project_dir=str(project_dir), profile_config=profile_config)
+    sql_context = {
+        "dbt_node_config": {
+            "file_path": str(project_dir / "models/x.sql"),
+            "original_file_path": "models/x.sql",
+        },
+        "package_name": "my_dbt_project",
+    }
+
+    assert operator._read_run_sql_from_target_dir(str(tmp_project_dir), sql_context) == "SELECT 1"
+
+
+def test_upload_sql_files_xcom_round_trip_with_async_lookup(tmp_path):
+    """The key the setup task pushes is the key the model task pulls, when dir and project name differ."""
+    project_dir = tmp_path / "simple"
+    run_sql = tmp_path / "target/run/my_dbt_project/models/x.sql"
+    run_sql.parent.mkdir(parents=True)
+    run_sql.write_text("SELECT 1")
+
+    pushed = {}
+    ti = MagicMock()
+    ti.xcom_push.side_effect = lambda key, value: pushed.__setitem__(key, value)
+    operator = DbtRunLocalOperator(task_id="test", project_dir=str(project_dir), profile_config=profile_config)
+    operator._upload_sql_files_xcom({"ti": ti}, str(tmp_path), "run")
+
+    from cosmos.operators.base import _async_run_sql_relative_path, _sanitize_xcom_key
+
+    node_config = {"file_path": str(project_dir / "models/x.sql"), "original_file_path": "models/x.sql"}
+    key = _sanitize_xcom_key(_async_run_sql_relative_path(str(project_dir), node_config, "my_dbt_project"))
+    assert zlib.decompress(base64.b64decode(pushed[key])).decode("utf-8") == "SELECT 1"

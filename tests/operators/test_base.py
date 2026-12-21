@@ -1,4 +1,5 @@
 import inspect
+import logging
 import sys
 from datetime import datetime
 from unittest.mock import patch
@@ -250,3 +251,14 @@ def test_process_global_flag_dumps_dicts_as_one_line_flow_yaml_that_round_trips(
     assert flag_name == "--vars"
     assert "\n" not in flag_value
     assert yaml.safe_load(flag_value) == value
+
+
+def test_async_run_sql_relative_path_warns_when_project_name_unreadable(tmp_path, caplog):
+    from cosmos.operators.base import _async_run_sql_relative_path
+
+    project_dir = tmp_path / "simple"
+    node_config = {"file_path": str(project_dir / "models/x.sql"), "original_file_path": "models/x.sql"}
+
+    with caplog.at_level(logging.WARNING):
+        assert _async_run_sql_relative_path(str(project_dir), node_config, None) == "simple/models/x.sql"
+    assert "Could not read the project name" in caplog.text
