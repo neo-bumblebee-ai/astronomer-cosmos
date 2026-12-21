@@ -2025,3 +2025,35 @@ def test_dag_with_ai_config_and_a_custom_output_type_serializes(mock_load_dbt_gr
     assert len(payload["dag"]["tasks"]) == len(dag.tasks)
     assert "ai_config" not in json.dumps(payload)
     assert "my_llm_conn" not in json.dumps(payload)
+
+
+@pytest.mark.parametrize(
+    "project_path_on, expected",
+    [("project_config", False), ("execution_config", None)],
+)
+@patch("cosmos.config.ProjectConfig.validate_project")
+@patch("cosmos.converter.validate_initial_user_config")
+@patch("cosmos.converter.DbtGraph")
+@patch("cosmos.converter.build_airflow_graph")
+def test_docker_passes_project_dir_only_from_execution_config(
+    mock_build_airflow_graph, mock_dbt_graph, mock_user_config, mock_validate_project, project_path_on, expected
+):
+    """ProjectConfig.dbt_project_path is usually a host path, so the Docker operators must not pass it to dbt.
+    ExecutionConfig.dbt_project_path is the documented path inside the image."""
+    if project_path_on == "project_config":
+        project_config = ProjectConfig(dbt_project_path="/host/path/project")
+        execution_config = ExecutionConfig(execution_mode=ExecutionMode.DOCKER)
+    else:
+        project_config = ProjectConfig(manifest_path="/host/manifest.json", project_name="project")
+        execution_config = ExecutionConfig(execution_mode=ExecutionMode.DOCKER, dbt_project_path="/app/project")
+    render_config = RenderConfig(dbt_project_path="/host/path/project")
+    with DAG("test-id", start_date=datetime(2022, 1, 1)) as dag:
+        DbtToAirflowConverter(
+            dag=dag,
+            project_config=project_config,
+            execution_config=execution_config,
+            render_config=render_config,
+            operator_args={"image": "sample-image"},
+        )
+    _, kwargs = mock_build_airflow_graph.call_args
+    assert kwargs["task_args"].get("pass_project_dir") is expected

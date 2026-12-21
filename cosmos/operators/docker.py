@@ -44,6 +44,9 @@ class DbtDockerBaseOperator(AbstractDbtBase, DockerOperator):  # type: ignore[mi
     """
     Executes a dbt core cli command in a Docker container.
 
+    :param pass_project_dir: Pass ``project_dir`` to dbt as ``--project-dir``, which must then be the path inside
+        the image. Cosmos sets it to ``False`` when the path comes from ``ProjectConfig.dbt_project_path``, which is
+        usually a host path, so dbt runs from the image's working directory.
     """
 
     template_fields: Sequence[str] = tuple(list(AbstractDbtBase.template_fields) + list(DockerOperator.template_fields))
@@ -54,9 +57,11 @@ class DbtDockerBaseOperator(AbstractDbtBase, DockerOperator):  # type: ignore[mi
         self,
         image: str,  # Make image a required argument since it's required by DockerOperator
         profile_config: ProfileConfig | None = None,
+        pass_project_dir: bool = True,
         **kwargs: Any,
     ) -> None:
         self.profile_config = profile_config
+        self.pass_project_dir = pass_project_dir
         if self.profile_config and not self.profile_config.profiles_yml_filepath:
             raise CosmosValueError(
                 "For ExecutionMode.DOCKER, specifying ProfileConfig only works with profiles_yml_filepath method and "
@@ -118,8 +123,10 @@ class DbtDockerBaseOperator(AbstractDbtBase, DockerOperator):  # type: ignore[mi
         self.dbt_executable_path = "dbt"
         dbt_cmd, env_vars = self.build_cmd(context=context, cmd_flags=cmd_flags)
         # ``add_global_flags`` skips project_dir so local mode can point dbt at a
-        # temporary copy. Docker runs in an image, so pass the path the user set.
-        if self.project_dir:
+        # temporary copy. Docker runs in an image, so pass the path the user set,
+        # unless dbt_cmd_flags already sets one.
+        has_project_dir = any(flag == "--project-dir" or flag.startswith("--project-dir=") for flag in dbt_cmd)
+        if self.pass_project_dir and self.project_dir and not has_project_dir:
             dbt_cmd.extend(["--project-dir", str(self.project_dir)])
         # set env vars
         self.environment: dict[str, Any] = {**env_vars, **self.environment}

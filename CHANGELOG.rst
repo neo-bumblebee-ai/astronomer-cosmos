@@ -16,7 +16,7 @@ Features
 
 Bug Fixes
 
-* Pass ``--project-dir`` to dbt in the Docker operators, so dbt runs against ``project_dir`` instead of the image's working directory. ``project_dir`` must be the path inside the container, as with the Kubernetes operators, by @neo-bumblebee-ai in #3280
+* Pass ``--project-dir`` to dbt in the Docker operators when the path is set on ``ExecutionConfig.dbt_project_path``, which must be the path inside the image, as with ``ExecutionMode.GCP_CLOUD_RUN_JOB``. DAGs that set the path only on ``ProjectConfig.dbt_project_path`` still run dbt from the image's working directory, and a ``--project-dir`` set in ``dbt_cmd_flags`` is kept, by @neo-bumblebee-ai in #3280
 
 1.16.1 (2026-12-17)
 -------------------

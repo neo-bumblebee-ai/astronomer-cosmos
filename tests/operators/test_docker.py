@@ -206,3 +206,26 @@ def test_build_and_run_cmd_invokes_interceptors(mock_docker_execute):
     vars_idx = operator.command.index("--vars")
     assert "new_var: new_var_value" in operator.command[vars_idx + 1]
     assert operator.environment.get("NEW_ENV_VAR") == "new_env_var_value"
+
+
+def test_dbt_docker_build_command_without_project_dir():
+    """No ``--project-dir`` when there is no project_dir, so dbt uses the image's working directory."""
+    operator = DbtRunDockerOperator(**{**base_kwargs, "project_dir": None})
+    operator.build_command(context=MagicMock(), cmd_flags=MagicMock())
+    assert "--project-dir" not in operator.command
+
+
+@pytest.mark.parametrize("user_flags", [["--project-dir", "/app/proj"], ["--project-dir=/app/proj"]])
+def test_dbt_docker_build_command_keeps_user_project_dir(user_flags):
+    """A ``--project-dir`` the user set in dbt_cmd_flags wins over project_dir."""
+    operator = DbtRunDockerOperator(**{**base_kwargs, "dbt_cmd_flags": user_flags})
+    operator.build_command(context=MagicMock(), cmd_flags=MagicMock())
+    assert "my/dir" not in operator.command
+    assert sum(flag.startswith("--project-dir") for flag in operator.command) == 1
+
+
+def test_dbt_docker_build_command_skips_project_dir_when_not_passed():
+    """``pass_project_dir=False`` keeps the old behaviour: dbt runs from the image's working directory."""
+    operator = DbtRunDockerOperator(**{**base_kwargs, "pass_project_dir": False})
+    operator.build_command(context=MagicMock(), cmd_flags=MagicMock())
+    assert "--project-dir" not in operator.command

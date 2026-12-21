@@ -120,6 +120,17 @@ This directory contains a Docker-specific example Dag.
 .. figure:: https://raw.githubusercontent.com/astronomer/astronomer-cosmos/main/docs/_static/jaffle_shop_docker_dag_run.png
     :width: 800
 
+Setting the dbt project path
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``ExecutionConfig.dbt_project_path`` to the path of the dbt project **inside the image**. The Docker operators
+pass it to dbt as ``--project-dir``. Use ``RenderConfig.dbt_project_path`` for the path on the Airflow host that
+Cosmos parses to render the DAG.
+
+If you set the path only on ``ProjectConfig.dbt_project_path``, Cosmos treats it as a host path and does not pass it
+to dbt, so dbt runs from the image's working directory. A ``--project-dir`` you set in ``dbt_cmd_flags`` always
+takes precedence.
+
 Specifying ProfileConfig
 ~~~~~~~~~~~~~~~~~~~~~~~~
 

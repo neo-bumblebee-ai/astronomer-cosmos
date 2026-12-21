@@ -283,6 +283,10 @@ def override_configuration(
     if project_config.dbt_project_path:
         render_config.project_path = project_config.dbt_project_path
         execution_config.project_path = project_config.dbt_project_path
+        if execution_config.execution_mode == ExecutionMode.DOCKER:
+            # ProjectConfig.dbt_project_path is usually a host path. Only
+            # ExecutionConfig.dbt_project_path is the path inside the image.
+            operator_args.setdefault("pass_project_dir", False)
 
     if render_config.dbt_deps is None:
         render_config.dbt_deps = project_config.install_dbt_deps
