@@ -447,8 +447,17 @@ class ProjectConfig:
 
         for name, path in mandatory_paths.items():
             if path is None or not path.exists():
+                manifest_hint = ""
+                if name == "manifest":
+                    manifest_hint = (
+                        ". The deployed dbt project must contain `target/manifest.json`: run `dbt parse` or "
+                        "`dbt compile` before deploying. If only some deploys include it, this error can appear "
+                        "and disappear between deploys"
+                    )
                 raise CosmosValueError(
-                    f"Could not find {name} at {path}" + dbt_project_path_bundle_hint(self.dbt_project_path)
+                    f"Could not find {name} at {path}"
+                    + manifest_hint
+                    + dbt_project_path_bundle_hint(self.dbt_project_path)
                 )
 
     def is_manifest_available(self) -> bool:
