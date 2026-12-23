@@ -22,6 +22,7 @@ Bug Fixes
 
 * Under ``LoadMode.DBT_MANIFEST``, ``config.meta.<path>:<value>`` no longer matches a node whose meta value is a scalar before the end of the path, so ``config.meta.owner.team:a`` no longer matches a node with ``meta: {owner: a}``. As a result, ``select`` can drop such a node and ``exclude`` no longer removes it. dbt does not match it either, by @AHKSammich in #3293
 * ``path:`` selectors now select the tests of the models in the path, wherever the tests are defined, as ``dbt ls`` does. Previously, a test defined outside the path was only considered if it came from a file named ``schema.yml`` and had a single parent, and even then the test or its model could be dropped depending on the order of the nodes, by @AHKSammich in #3295
+* With ``LoadMode.DBT_MANIFEST`` and ``LoadMode.CUSTOM``, a ``path:`` selector with a graph operator, such as ``select=["path:models/staging+"]``, now matches only that folder, as in dbt. Previously it also matched sibling folders that start with the same name, such as ``models/staging_archive``, in both ``select`` and ``exclude``, by @neo-bumblebee-ai in #3301
 
 1.16.1 (2026-12-17)
 -------------------
