@@ -239,6 +239,12 @@ When the ``dbt build`` command run by ``DbtProducerWatcherOperator`` fails, it w
 The individual watcher tasks that subclass ``DbtConsumerWatcherSensor`` can retry the dbt command themselves, using the same behavior as ``ExecutionMode.LOCAL``.
 
 If a branch of the DAG fails, users can clear the status of a failed consumer task, including its downstream tasks, via the Airflow UI, and each of them will run in ``ExecutionMode.LOCAL``.
+A task whose node dbt skipped because of an upstream failure runs its dbt command on its first attempt, with or without
+``retries``. The exception is a task with ``retries`` when ``watcher_dbt_retry_queue`` is set: its first attempt fails
+and the retry runs the dbt command on that queue.
+
+This applies to any first attempt, not only after a clear. For example, when a source test fails and sources are not
+rendered, or when a user marks an upstream task as success, the task runs its dbt command instead of failing.
 
 **Producer retry behavior**
 
@@ -250,6 +256,18 @@ If a branch of the DAG fails, users can clear the status of a failed consumer ta
    Producer raises ``AirflowSkipException`` instead of returning success, and backs up XCom values
    to an Airflow Variable so consumer sensors can read model statuses from the first attempt
    (`#2559 <https://github.com/astronomer/astronomer-cosmos/pull/2559>`_).
+
+.. versionchanged:: 1.16.1
+   Consumer sensors whose node has a status no longer wait for a producer that is ``up_for_retry``, because its
+   retry only skips. They act as they do after that skip. A task whose node failed fails its first attempt and runs
+   its dbt command on its retry. A task whose node dbt skipped for an upstream failure runs its dbt command on its
+   first attempt (`#3001 <https://github.com/astronomer/astronomer-cosmos/issues/3001>`_).
+   On its first attempt, a task whose node never reported a status still waits for the producer's retry, so the
+   producer's ``retry_delay`` remains a pause after a transient failure.
+   On Airflow 3.4 and newer all consumer sensors still wait for the producer's retry, because Airflow keeps XComs
+   per attempt and the statuses of the failed attempt cannot be read until the retry restores them.
+   `apache/airflow#79205 <https://github.com/apache/airflow/pull/79205>`_ proposes the Airflow change that would
+   lift this.
 
 When the ``DbtProducerWatcherOperator`` is triggered for a retry (``try_number > 1``), it raises
 ``AirflowSkipException`` instead of re-running the ``dbt build`` command. Before skipping, it restores
@@ -276,12 +294,23 @@ and later, the per-node backup uses the Airflow task store instead of a Variable
 7. On their own retry, failed consumers fall back to running dbt individually for their model
    (via ``_fallback_to_non_watcher_run``), behaving like ``ExecutionMode.LOCAL``.
 
+On Airflow older than 3.4, consumer sensors can read the statuses of the producer's failed attempt, so steps 5 to 7
+start as soon as the producer fails, without waiting for steps 3 and 4. A consumer whose node has no status still
+waits for them on its first attempt.
+
 **Important considerations:**
 
 - Users may configure ``retries`` freely on the producer task. On any retry attempt (``try_number > 1``),
   the producer gracefully skips execution — it will not re-run the ``dbt build`` command.
 - Retrying the producer (or clearing an entire TaskGroup) is safe and will not cause duplicate dbt builds.
-- During the retry of the sensor tasks, they will effectively run the corresponding dbt commands.
+- The exception is a producer that never ran, because a task upstream of it failed and the producer ended in
+  ``upstream_failed``. Its consumers fall back to running their own models. If you clear only that producer
+  (without its consumers) while they are still running, it runs its first attempt, a full ``dbt build``, and the
+  two can build the same model at the same time. Clear the producer together with its consumers, as the Airflow
+  UI does by default.
+- During the retry of the sensor tasks, they will effectively run the corresponding dbt commands. A sensor whose node
+  dbt skipped for an upstream failure runs it on its first attempt instead, for example a downstream task cleared
+  together with its failed upstream.
 
 The overall retry behavior will be further improved once `#1978 <https://github.com/astronomer/astronomer-cosmos/issues/1978>`_ is implemented.
 
@@ -350,7 +379,7 @@ Airflow 3.3 and later: backup in the task store
 .. versionchanged:: 1.16.0
 
 On Airflow 3.3 and later, with ``enable_watcher_reliable_retry`` left at ``True``, the producer keeps this
-backup in the Airflow `task store <https://cwiki.apache.org/confluence/display/AIRFLOW/AIP-103%3A+Task+State+Management>`_
+backup in the Airflow `task store <https://airflow.apache.org/blog/airflow-3.3.0/#-task--asset-state-store-aip-103-tasks-that-remember>`_
 instead of a Variable (`#2771 <https://github.com/astronomer/astronomer-cosmos/issues/2771>`_). This means:
 
 - The per-node backup writes make no secrets-backend calls. Every Variable write first looks the key up in each
@@ -431,6 +460,8 @@ In watcher execution mode there are three different "types" of tasks that are ex
 - Producer tasks: execute a ``dbt build`` for the dbt project being rendered and orchestrated with watcher execution mode
 - Consumer tasks: (first try) lightweight sensors that wait for the producer task to complete
 - Consumer tasks: (retries) executes a dbt command for a specific node, **only when there is failure for that node**
+- Consumer tasks: (first try, node skipped by dbt for an upstream failure) executes the dbt command for the node,
+  unless ``watcher_dbt_retry_queue`` is set and the task has a retry left
 
 Producer tasks typically require a high-memory worker to execute the ``dbt build`` command. On their first attempt, the consumer sensors require minimal CPU and memory resources. However, if these tasks retry, they execute the dbt command for the node, which may require significantly more resources.
 
@@ -607,33 +638,26 @@ As a workaround, set ``max_active_runs=1`` on the DAG.
 
 For details, see `#2596 <https://github.com/astronomer/astronomer-cosmos/issues/2596>`_.
 
+.. _watcher-profile-overrides:
+
 Per-node profile overrides
 ++++++++++++++++++++++++++
 
-The producer ``DbtProducerWatcherOperator`` builds every node in a single dbt command, using the ``profile_config`` given to ``DbtDag`` or ``DbtTaskGroup``. It does not apply the per-node ``meta.cosmos.profile_config`` overrides described in :ref:`profile-customise-per-node`.
+A node can set ``meta.cosmos.profile_config`` to use a different connection from the ``ProfileConfig`` on ``DbtDag`` or ``DbtTaskGroup``. See :ref:`profile-customise-per-node`.
 
-Model, seed and snapshot consumer tasks carry the override, so it takes effect only when one of them falls back to running dbt itself, for example on a retry or a manual clear. Test tasks under ``TestBehavior.AFTER_EACH`` use the profile of the model they test, unless ``should_detach_multiple_parents_tests`` gives a test a task of its own. The same model can therefore run under different connections, depending on which task ran it. When it renders the DAG, Cosmos logs a warning that lists up to ten of the overridden nodes.
+The producer runs one ``dbt build`` with the task group's profile, so that command cannot apply the override. Cosmos keeps each overridden node, and every rendered node downstream of it, out of the producer. Downstream includes a node whose only path from the override goes through a model that was not rendered. Each excluded node is named with a selector that matches that node and not a neighbor that merely shares an ``fqn`` prefix (``fqn:`` is a prefix match, so ``fqn:p.orders`` would also drop ``orders/line_items``). The excluded nodes are rendered with the concrete operator for this watcher mode (``DbtRunLocalOperator`` for ``ExecutionMode.WATCHER``, and the Kubernetes or GKE operator for the other watcher modes). The override is applied on the node that declares it. Downstream nodes that do not declare an override keep the task group's profile, and they run outside the producer, so they lose the watcher speedup.
 
-As a workaround, split the project into one ``DbtTaskGroup`` per profile, each with its own ``ProfileConfig`` and a ``RenderConfig`` ``select`` or ``exclude`` that picks its nodes. dbt does not resolve dependencies across the groups, so set the dependencies between them in Airflow:
+A test that depends on an excluded node and on a node the producer still builds is not left on that node's test sensor. dbt drops the test when any parent is excluded, so the sensor would wait for a status that never arrives. Cosmos runs that test as its own concrete task and removes it from the producer's test list.
 
-.. code-block:: python
+There is still one producer. ``producer_task_id``, the XCom keys and the producer-done gate stay the same. Airflow edges from the dbt graph order the concrete tasks against the consumer sensors that are still watching the producer.
 
-    with DAG(...):
-        default_models = DbtTaskGroup(
-            group_id="default_models",
-            project_config=project_config,
-            profile_config=default_profile_config,
-            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
-            render_config=RenderConfig(exclude=["tag:restricted"]),
-        )
-        restricted_models = DbtTaskGroup(
-            group_id="restricted_models",
-            project_config=project_config,
-            profile_config=restricted_profile_config,
-            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
-            render_config=RenderConfig(select=["tag:restricted"]),
-        )
-        default_models >> restricted_models
+When the producer checks source freshness, the concrete tasks honour the ``freshness_callback`` result too. Before running dbt, each one waits for the producer to apply the callback, then is skipped or failed the same way a consumer sensor would be. A retry or a manual clear runs dbt.
+
+An override on a seed is ignored when ``seed_rendering_behavior`` is ``NONE`` or ``RENDER_ONLY``: no task would run that seed, so the producer keeps building it.
+
+``RenderConfig.selector`` cannot exclude these nodes, because dbt ignores ``--exclude`` when ``--selector`` is set. Cosmos logs a warning and leaves the nodes on the producer, so a DAG that already uses both still imports.
+
+``TestBehavior.AFTER_ALL`` is unchanged: the single test task uses the task group's profile, as it does in other execution modes. Ephemeral models are not run by the producer, so an override on an ephemeral model does not pull its downstream nodes out of the producer.
 
 For details, see `#3196 <https://github.com/astronomer/astronomer-cosmos/issues/3196>`_.
 
@@ -774,7 +798,7 @@ Asynchronous sensor execution
 +++++++++++++++++++++++++++++
 
 - Deferrable execution is currently supported only for dbt models, seeds and snapshots.
-- Deferrable execution applies only to the first task attempt (try number 1). For subsequent retries, the sensor falls back to synchronous execution.
+- A retry (try number 2 or later) runs its dbt command synchronously once the producer has stopped. While the producer is still running, a retry defers as the first attempt does.
 
 To disable asynchronous execution, set the ``deferrable`` flag to ``False`` in the ``operator_args``.
 
