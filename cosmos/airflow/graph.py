@@ -901,90 +901,38 @@ def _is_own_profile_override_applied(node: DbtNode, render_config: RenderConfig)
 _MAX_LISTED_PROFILE_OVERRIDES = 10
 
 
-def _fqn_prefix_matches(fqn: list[str], selector: str) -> bool:
-    """True when dbt's ``fqn`` method would match ``selector`` against ``fqn``.
+def _exact_exclude_selector(node: DbtNode) -> str:
+    """A dbt ``--exclude`` token that matches ``node`` and no other node.
 
-    ``fqn:`` is a prefix match: ``p.orders`` also matches ``p.orders.line_items``.
-    A selector with no dot matches the fqn leaf exactly, which does not.
+    A bare name is not exact: dbt also matches it against the fqn without the package, so ``orders``
+    drops ``models/orders/line_items.sql`` and a test named ``orders``. ``fqn:`` is a prefix match,
+    and the graph operator ``+`` follows the whole manifest. Names are unique per package and resource
+    type, except that a model's name is shared by all of its versions, so models and seeds are named
+    by file (one file per version). ``package_name`` is not set under ``LoadMode.DBT_LS``, so the
+    package is read from the ``unique_id``.
     """
-    if not fqn or not selector:
-        return False
-    if "." not in selector and fqn[-1] == selector:
-        return True
-    flat: list[str] = []
-    for part in fqn:
-        flat.extend(part.split("."))
-    parts = selector.split(".")
-    if len(parts) > len(flat):
-        return False
-    return flat[: len(parts)] == parts
-
-
-def _node_matches_exclude_selector(node: DbtNode, selector: str) -> bool:
-    """True when every comma-separated part of ``selector`` matches ``node`` the way dbt would."""
-    for part in selector.split(","):
-        if part.startswith("source:"):
-            if node.resource_type != DbtResourceType.SOURCE or node.resource_name != part.removeprefix("source:"):
-                return False
-            continue
-        if part.startswith("package:"):
-            if node.package_name != part.removeprefix("package:"):
-                return False
-            continue
-        value = part.removeprefix("fqn:")
-        if node.fqn:
-            if not _fqn_prefix_matches(node.fqn, value):
-                return False
-            continue
-        if node.resource_name.split(".")[0] != value and node.unique_id != value:
-            return False
-    return True
-
-
-def _anchored_exclude_selector(node: DbtNode, nodes: dict[str, DbtNode], excluded_ids: set[str]) -> str:
-    """A dbt ``--exclude`` token for ``node`` that does not also match a node the producer still runs.
-
-    ``fqn:`` is not used: it is a prefix match, so ``fqn:p.orders`` also excludes ``orders/line_items``.
-    The graph operator ``+`` is not used either: it follows the whole manifest, not only rendered nodes.
-    """
+    package = node.package_name or node.unique_id.split(".")[1]
     if node.resource_type == DbtResourceType.SOURCE:
-        candidates = [f"source:{node.resource_name}"]
-    elif node.resource_type == DbtResourceType.TEST:
-        # Hash-suffixed test unique_ids are not valid dbt selectors.
-        candidates = [node.resource_name.split(".")[0]]
+        return f"source:{package}.{node.resource_name}"
+    if node.resource_type in (DbtResourceType.MODEL, DbtResourceType.SEED):
+        name = f"file:{node.original_file_path.name}"
     else:
-        leaf = node.resource_name.split(".")[0]
-        candidates = [leaf]
-        if node.package_name:
-            candidates.append(f"{leaf},package:{node.package_name}")
-    for candidate in candidates:
-        matched = {node_id for node_id, other in nodes.items() if _node_matches_exclude_selector(other, candidate)}
-        if node.unique_id in matched and matched <= excluded_ids:
-            return candidate
-    return candidates[0]
+        # Hash-suffixed test unique_ids are not valid dbt selectors. A snapshot file can hold several snapshots.
+        name = node.resource_name.split(".")[0]
+    return f"{name},resource_type:{node.resource_type.value},package:{package}"
 
 
 def _collect_descendants(nodes: dict[str, DbtNode], roots: set[str]) -> set[str]:
     """Rendered nodes downstream of ``roots``.
 
-    ``all_downstream`` is the manifest closure, so a rendered node stays downstream when the only
-    path goes through a node Cosmos did not render. ``depends_on`` covers tests, which are not
-    stored in ``downstream``.
+    ``hidden_parents`` links a node to its nearest rendered ancestors through nodes Cosmos did not
+    render, so a node stays downstream when the only path goes through one of them.
     """
-    descendants: set[str] = set()
-    rendered = set(nodes)
-    for root_id in roots:
-        root = nodes.get(root_id)
-        if root is None:
-            continue
-        descendants.update(
-            child_id for child_id in root.all_downstream if child_id in rendered and child_id not in roots
-        )
-
     children: dict[str, list[str]] = defaultdict(list)
     for node_id, node in nodes.items():
-        for parent_id in node.depends_on:
+        for parent_id in (*node.depends_on, *node.hidden_parents):
             children[parent_id].append(node_id)
+    descendants: set[str] = set()
     stack = list(roots)
     while stack:
         current = stack.pop()
@@ -994,6 +942,22 @@ def _collect_descendants(nodes: dict[str, DbtNode], roots: set[str]) -> set[str]
             descendants.add(child_id)
             stack.append(child_id)
     return descendants
+
+
+def _add_hidden_parent_dependencies(
+    nodes: dict[str, DbtNode], tasks_map: dict[str, Any], nodes_outside_producer: set[str]
+) -> None:
+    """Order tasks outside the producer after ancestors linked only through nodes that are not rendered.
+
+    The producer's ``dbt build`` keeps that order for the nodes it builds. A concrete task has only
+    the Airflow edges, and ``create_airflow_task_dependencies`` follows rendered parents only.
+    """
+    for node_id in nodes_outside_producer:
+        if node_id not in tasks_map:
+            continue
+        for parent_id in nodes[node_id].hidden_parents:
+            if parent_id in tasks_map:
+                tasks_map[parent_id] >> tasks_map[node_id]
 
 
 def _list_node_ids(node_ids: list[str]) -> str:
@@ -1049,31 +1013,7 @@ def _prepare_watcher_profile_overrides(
         for node_id in outside_producer
         if node_id in nodes and _is_run_by_watcher_producer(nodes[node_id], execution_mode, render_config)
     }
-    selectors: list[str] = []
-    seen: set[str] = set()
-    for node_id, node in nodes.items():
-        if node_id not in excluded_ids:
-            continue
-        selector = _anchored_exclude_selector(node, nodes, excluded_ids)
-        matched = {other_id for other_id, other in nodes.items() if _node_matches_exclude_selector(other, selector)}
-        extras = matched - excluded_ids
-        if extras:
-            # No exact token. Pull the extra matches out of the producer too, or their sensors wait forever.
-            logger.warning(
-                "ExecutionMode.%s exclude selector %s also matches %s. Those nodes run outside the producer.",
-                execution_mode.name,
-                selector,
-                _list_node_ids(sorted(extras)),
-            )
-            outside_producer.update(extras)
-            excluded_ids.update(
-                extra_id
-                for extra_id in extras
-                if _is_run_by_watcher_producer(nodes[extra_id], execution_mode, render_config)
-            )
-        if selector not in seen:
-            seen.add(selector)
-            selectors.append(selector)
+    selectors = [_exact_exclude_selector(node) for node_id, node in nodes.items() if node_id in excluded_ids]
     logger.info(
         "ExecutionMode.%s excludes these nodes and their downstream from the producer so "
         "meta.cosmos.profile_config is honored: %s.",
@@ -1753,6 +1693,7 @@ def build_airflow_graph(
     )
 
     create_airflow_task_dependencies(nodes, tasks_map)
+    _add_hidden_parent_dependencies(nodes, tasks_map, nodes_outside_producer)
     if group_nodes_by_folder and AIRFLOW_VERSION >= Version("3.3.1"):
         warn_about_folder_task_group_cycles(nodes, tasks_map)
 

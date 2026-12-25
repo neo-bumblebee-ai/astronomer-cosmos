@@ -2341,6 +2341,15 @@ def _producer(dag):
     return dag.task_dict["dbt_producer_watcher"]
 
 
+def _excluded_names(dag):
+    """Node names in the producer's profile-override excludes (``file:a.sql,...`` gives ``a``)."""
+    names = []
+    for token in (_producer(dag).exclude or "").split():
+        first = token.split(",")[0]
+        names.append(Path(first.removeprefix("file:")).stem if first.startswith("file:") else first)
+    return names
+
+
 @pytest.mark.parametrize(
     "test_behavior,should_detach_multiple_parents_tests",
     [
@@ -2358,8 +2367,9 @@ def test_watcher_excludes_profile_overrides_from_the_producer(
     )
 
     tokens = (_producer(dag).exclude or "").split()
-    assert "restricted_model" in tokens
+    assert f"file:restricted_model.sql,resource_type:model,package:{SAMPLE_PROJ_PATH.stem}" in tokens
     assert all("+" not in token and not token.startswith("fqn:") for token in tokens)
+    tokens = _excluded_names(dag)
     assert "default_model" not in tokens
     assert "restricted_test" not in tokens
     # AFTER_EACH still runs tests in the producer, and dbt drops a test when any parent is excluded.
@@ -2398,7 +2408,31 @@ def test_watcher_multi_parent_test_is_removed_from_the_producer_sensor(nodes_wit
     assert isinstance(dag.task_dict["restricted_multi_parent_test_test"], DbtTestLocalOperator)
     assert isinstance(dag.task_dict["default_model.run"], DbtRunWatcherOperator)
     assert isinstance(dag.task_dict["default_model.test"], DbtTestWatcherOperator)
-    assert "restricted_multi_parent_test" in (producer.exclude or "").split()
+    assert (
+        f"restricted_multi_parent_test,resource_type:test,package:{SAMPLE_PROJ_PATH.stem}"
+        in (producer.exclude or "").split()
+    )
+
+
+def test_watcher_model_whose_only_test_left_the_producer_has_no_test_sensor(nodes_with_profile_overrides):
+    """If every test of a consumer model is excluded with another parent, its test sensor would wait forever."""
+    nodes = dict(nodes_with_profile_overrides)
+    restricted_id = f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model"
+    default_id = f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.default_model"
+    multi_id = f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.restricted_multi_parent_test"
+    nodes.pop(f"{DbtResourceType.TEST.value}.{SAMPLE_PROJ_PATH.stem}.restricted_test")
+    dag = _render_with_profile_overrides(
+        nodes,
+        ExecutionMode.WATCHER,
+        TestBehavior.AFTER_EACH,
+        should_detach_multiple_parents_tests=False,
+        tests_per_model={default_id: [multi_id], restricted_id: [multi_id]},
+    )
+
+    assert _producer(dag).tests_per_model == {}
+    assert isinstance(dag.task_dict["default_model_run"], DbtRunWatcherOperator)
+    assert "default_model.test" not in dag.task_dict
+    assert isinstance(dag.task_dict["restricted_multi_parent_test_test"], DbtTestLocalOperator)
 
 
 def test_watcher_runs_downstream_of_an_override_outside_the_producer_with_the_group_profile():
@@ -2430,7 +2464,7 @@ def test_watcher_runs_downstream_of_an_override_outside_the_producer_with_the_gr
     )
 
     tokens = (_producer(dag).exclude or "").split()
-    assert tokens == ["restricted_model", "child_model"]
+    assert _excluded_names(dag) == ["restricted_model", "child_model"]
     assert all("+" not in token and not token.startswith("fqn:") for token in tokens)
     assert isinstance(dag.task_dict["restricted_model.run"], DbtRunLocalOperator)
     assert isinstance(dag.task_dict["restricted_model.test"], DbtTestLocalOperator)
@@ -2500,12 +2534,16 @@ def test_watcher_profile_override_keeps_render_config_exclude():
         exclude=["tag:nightly"],
     )
 
-    assert _producer(dag).exclude == "tag:nightly restricted_model"
+    assert (
+        _producer(dag).exclude
+        == f"tag:nightly file:restricted_model.sql,resource_type:model,package:{SAMPLE_PROJ_PATH.stem}"
+    )
     assert "fqn:" not in _producer(dag).exclude
 
 
 def test_watcher_exclude_does_not_drop_an_fqn_prefix_neighbor():
-    """``fqn:p.orders`` also matches ``orders/line_items``. The leaf name does not."""
+    """dbt matches a bare name against the fqn without the package too, so ``--exclude orders`` would
+    also drop ``models/orders/line_items.sql`` and a test named ``orders``. The file token does not."""
     orders = DbtNode(
         unique_id="model.p.orders",
         resource_type=DbtResourceType.MODEL,
@@ -2524,15 +2562,52 @@ def test_watcher_exclude_does_not_drop_an_fqn_prefix_neighbor():
         fqn=["p", "orders", "line_items"],
         config={"materialized": "table"},
     )
+    singular_test = DbtNode(
+        unique_id="test.p.orders",
+        resource_type=DbtResourceType.TEST,
+        depends_on=[line_items.unique_id],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("tests/orders.sql"),
+        fqn=["p", "orders"],
+    )
+    line_items.has_test = True
+    line_items.has_non_detached_test = True
     dag = _render_with_profile_overrides(
-        {orders.unique_id: orders, line_items.unique_id: line_items},
+        {orders.unique_id: orders, line_items.unique_id: line_items, singular_test.unique_id: singular_test},
         ExecutionMode.WATCHER,
-        TestBehavior.NONE,
+        TestBehavior.AFTER_EACH,
+        tests_per_model={line_items.unique_id: [singular_test.unique_id]},
     )
 
-    assert _producer(dag).exclude == "orders"
+    assert _producer(dag).exclude == "file:orders.sql,resource_type:model,package:p"
     assert isinstance(dag.task_dict["orders_run"], DbtRunLocalOperator)
-    assert isinstance(dag.task_dict["line_items_run"], DbtRunWatcherOperator)
+    assert isinstance(dag.task_dict["line_items.run"], DbtRunWatcherOperator)
+    assert isinstance(dag.task_dict["line_items.test"], DbtTestWatcherOperator)
+
+
+def test_watcher_exclude_names_only_the_overridden_version():
+    """dbt matches ``cust`` against every version of the model. Each version has its own file."""
+    versions = {}
+    for version in ("v1", "v2"):
+        node = DbtNode(
+            unique_id=f"model.p.cust.{version}",
+            resource_type=DbtResourceType.MODEL,
+            depends_on=[],
+            path_base=SAMPLE_PROJ_PATH,
+            original_file_path=Path(f"models/cust_{version}.sql"),
+            fqn=["p", "cust", version],
+            config={"materialized": "table"},
+        )
+        versions[node.unique_id] = node
+    versions["model.p.cust.v1"].config = {
+        "materialized": "table",
+        "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}},
+    }
+    dag = _render_with_profile_overrides(versions, ExecutionMode.WATCHER, TestBehavior.NONE)
+
+    assert _producer(dag).exclude == "file:cust_v1.sql,resource_type:model,package:p"
+    assert isinstance(dag.task_dict["cust_v1_run"], DbtRunLocalOperator)
+    assert isinstance(dag.task_dict["cust_v2_run"], DbtRunWatcherOperator)
 
 
 def test_watcher_follows_downstream_through_a_node_that_is_not_rendered():
@@ -2553,8 +2628,8 @@ def test_watcher_follows_downstream_through_a_node_that_is_not_rendered():
         original_file_path=Path("models/child_model.sql"),
         config={"materialized": "table"},
     )
-    # ``hidden_model`` is not rendered. The manifest still records child as downstream of the override.
-    overridden.all_downstream = [hidden_id, child.unique_id]
+    # ``hidden_model`` is not rendered. DbtGraph links child to the override through it.
+    child.hidden_parents = [overridden.unique_id]
     dag = _render_with_profile_overrides(
         {overridden.unique_id: overridden, child.unique_id: child},
         ExecutionMode.WATCHER,
@@ -2562,8 +2637,46 @@ def test_watcher_follows_downstream_through_a_node_that_is_not_rendered():
     )
 
     assert isinstance(dag.task_dict["child_model_run"], DbtRunLocalOperator)
-    assert "child_model" in (_producer(dag).exclude or "").split()
+    assert "child_model" in _excluded_names(dag)
     assert "+" not in (_producer(dag).exclude or "")
+    # No rendered edge links them, so the concrete child must still wait for the override.
+    assert "restricted_model_run" in dag.task_dict["child_model_run"].upstream_task_ids
+
+
+def test_watcher_orders_a_concrete_task_after_a_consumer_through_a_node_that_is_not_rendered():
+    """plain -> hidden -> child, and override -> child. The producer builds plain; child must wait for its sensor."""
+    overridden = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.restricted_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/restricted_model.sql"),
+        config={"materialized": "table", "meta": {"cosmos": {"profile_config": {"target_name": "restricted"}}}},
+    )
+    plain = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.plain_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/plain_model.sql"),
+        config={"materialized": "table"},
+    )
+    child = DbtNode(
+        unique_id=f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.child_model",
+        resource_type=DbtResourceType.MODEL,
+        depends_on=[overridden.unique_id, f"{DbtResourceType.MODEL.value}.{SAMPLE_PROJ_PATH.stem}.hidden_model"],
+        path_base=SAMPLE_PROJ_PATH,
+        original_file_path=Path("models/child_model.sql"),
+        config={"materialized": "table"},
+        hidden_parents=[plain.unique_id],
+    )
+    dag = _render_with_profile_overrides(
+        {node.unique_id: node for node in (overridden, plain, child)}, ExecutionMode.WATCHER, TestBehavior.NONE
+    )
+
+    assert isinstance(dag.task_dict["plain_model_run"], DbtRunWatcherOperator)
+    assert isinstance(dag.task_dict["child_model_run"], DbtRunLocalOperator)
+    assert dag.task_dict["child_model_run"].upstream_task_ids == {"restricted_model_run", "plain_model_run"}
 
 
 @pytest.mark.parametrize("seed_rendering_behavior", [SeedRenderingBehavior.NONE, SeedRenderingBehavior.RENDER_ONLY])
@@ -2793,7 +2906,7 @@ def test_watcher_excludes_source_overrides_only_when_the_producer_checks_freshne
     )
 
     assert (source.unique_id in outside) is is_excluded
-    assert (excludes == ["source:raw.orders"]) is is_excluded
+    assert (excludes == [f"source:{SAMPLE_PROJ_PATH.stem}.raw.orders"]) is is_excluded
 
 
 def test_watcher_source_override_renders_downstream_outside_the_producer():
@@ -2925,7 +3038,7 @@ def test_watcher_kubernetes_profile_override_uses_the_kubernetes_operator():
 
     assert isinstance(dag.task_dict["restricted_model_run"], DbtRunKubernetesOperator)
     assert dag.task_dict["restricted_model_run"].profile_config.target_name == "restricted"
-    assert "restricted_model" in (_producer(dag).exclude or "").split()
+    assert "restricted_model" in _excluded_names(dag)
     assert "+" not in (_producer(dag).exclude or "")
 
 

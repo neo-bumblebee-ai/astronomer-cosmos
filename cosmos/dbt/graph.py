@@ -141,8 +141,9 @@ class DbtNode:
     has_test: bool = False
     has_non_detached_test: bool = False
     downstream: list[str] = field(default_factory=lambda: [])
-    # Transitive closure of ``downstream``, computed from the full manifest (not only rendered nodes).
-    all_downstream: list[str] = field(default_factory=lambda: [])
+    # Nearest rendered ancestors reached only through nodes that are not rendered. Set in watcher
+    # modes when a node has a profile override, to keep the nodes moved out of the producer in order.
+    hidden_parents: list[str] = field(default_factory=lambda: [])
     fqn: list[str] | None = None
 
     @property
@@ -1527,15 +1528,40 @@ class DbtGraph:
                     if parent_node is not None:
                         parent_node.downstream.append(node.unique_id)
         if execution_mode in _WATCHER_EXECUTION_MODES:
-            self._set_profile_override_downstream()
+            self._set_hidden_parents()
         self.tests_per_model = tests_per_model
 
-    def _set_profile_override_downstream(self) -> None:
-        """Set ``all_downstream`` on nodes with a profile override, the only nodes watcher modes move out of the producer."""
-        children = {node_id: node.downstream for node_id, node in self.nodes.items()}
+    def _set_hidden_parents(self) -> None:
+        """Set ``hidden_parents`` on rendered nodes when a node has a profile override.
+
+        Watcher modes move an overridden node and everything downstream of it out of the producer.
+        Downstream includes nodes reached through a node that is not rendered, and their tasks need
+        an Airflow edge from the nearest rendered ancestor to keep dbt's order.
+        """
+        if not any(_has_profile_override(node) for node in self.filtered_nodes.values()):
+            return
+        rendered = set(self.filtered_nodes)
+        memo: dict[str, set[str]] = {}
+        unknown: set[str] = set()
         for node in self.filtered_nodes.values():
-            if _has_profile_override(node):
-                node.all_downstream = _transitive_downstream(children, node.unique_id)
+            if node.resource_type == DbtResourceType.TEST:
+                continue
+            ancestors: set[str] = set()
+            for parent_id in node.depends_on:
+                if parent_id in rendered:
+                    continue
+                if parent_id in self.nodes:
+                    ancestors |= _rendered_ancestors(parent_id, self.nodes, rendered, memo, unknown)
+                elif _is_buildable_unique_id(parent_id):
+                    unknown.add(parent_id)
+            node.hidden_parents = sorted(ancestors)
+        if unknown:
+            logger.warning(
+                "Cosmos did not load these nodes, so it cannot tell whether nodes downstream of them are also "
+                "downstream of a node with meta.cosmos.profile_config, which watcher modes run outside the "
+                "producer: %s. LoadMode.DBT_LS only loads the nodes it renders; LoadMode.DBT_MANIFEST loads them all.",
+                ", ".join(sorted(unknown)[:10]),
+            )
 
 
 _WATCHER_EXECUTION_MODES = (ExecutionMode.WATCHER, ExecutionMode.WATCHER_KUBERNETES, ExecutionMode.WATCHER_GCP_GKE)
@@ -1548,19 +1574,47 @@ def _has_profile_override(node: DbtNode) -> bool:
     return isinstance(cosmos_meta, dict) and bool(cosmos_meta.get("profile_config"))
 
 
-def _transitive_downstream(children: dict[str, list[str]], root_id: str) -> list[str]:
-    """Return every node reachable downstream of ``root_id``, including through nodes that are not rendered.
+def _is_buildable_unique_id(unique_id: str) -> bool:
+    return unique_id.split(".", 1)[0] in ("model", "seed", "snapshot")
 
-    Iterative, so a long chain of models does not hit Python's recursion limit.
+
+def _rendered_ancestors(
+    hidden_id: str, nodes: dict[str, DbtNode], rendered: set[str], memo: dict[str, set[str]], unknown: set[str]
+) -> set[str]:
+    """Nearest rendered ancestors of ``hidden_id``, a node that is not rendered.
+
+    Iterative and memoized, so a long chain of nodes that are not rendered neither recurses nor
+    repeats work. Parents missing from ``nodes`` are added to ``unknown``.
     """
-    ordered: list[str] = []
-    seen = {root_id}
-    stack = list(reversed(children.get(root_id, [])))
+    in_progress: set[str] = set()
+    stack = [hidden_id]
     while stack:
-        node_id = stack.pop()
-        if node_id in seen:
+        node_id = stack[-1]
+        if node_id in memo:
+            stack.pop()
             continue
-        seen.add(node_id)
-        ordered.append(node_id)
-        stack.extend(reversed(children.get(node_id, [])))
-    return ordered
+        parents = nodes[node_id].depends_on
+        pending = [
+            parent_id
+            for parent_id in parents
+            if parent_id not in rendered
+            and parent_id in nodes
+            and parent_id not in memo
+            and parent_id not in in_progress
+        ]
+        if pending and node_id not in in_progress:
+            in_progress.add(node_id)
+            stack.extend(pending)
+            continue
+        stack.pop()
+        in_progress.discard(node_id)
+        ancestors: set[str] = set()
+        for parent_id in parents:
+            if parent_id in rendered:
+                ancestors.add(parent_id)
+            elif parent_id in memo:
+                ancestors |= memo[parent_id]
+            elif parent_id not in nodes and _is_buildable_unique_id(parent_id):
+                unknown.add(parent_id)
+        memo[node_id] = ancestors
+    return memo[hidden_id]

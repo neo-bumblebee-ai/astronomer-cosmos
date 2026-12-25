@@ -645,7 +645,9 @@ Per-node profile overrides
 
 A node can set ``meta.cosmos.profile_config`` to use a different connection from the ``ProfileConfig`` on ``DbtDag`` or ``DbtTaskGroup``. See :ref:`profile-customise-per-node`.
 
-The producer runs one ``dbt build`` with the task group's profile, so that command cannot apply the override. Cosmos keeps each overridden node, and every rendered node downstream of it, out of the producer. Downstream includes a node whose only path from the override goes through a model that was not rendered. Each excluded node is named with a selector that matches that node and not a neighbor that merely shares an ``fqn`` prefix (``fqn:`` is a prefix match, so ``fqn:p.orders`` would also drop ``orders/line_items``). The excluded nodes are rendered with the concrete operator for this watcher mode (``DbtRunLocalOperator`` for ``ExecutionMode.WATCHER``, and the Kubernetes or GKE operator for the other watcher modes). The override is applied on the node that declares it. Downstream nodes that do not declare an override keep the task group's profile, and they run outside the producer, so they lose the watcher speedup.
+The producer runs one ``dbt build`` with the task group's profile, so that command cannot apply the override. Cosmos keeps each overridden node, and every rendered node downstream of it, out of the producer. Downstream includes a node whose only path from the override goes through a model that was not rendered, and Cosmos adds an Airflow edge from the nearest rendered ancestor so that node still runs after it. Under ``LoadMode.DBT_LS``, nodes excluded by ``RenderConfig`` are not loaded, so Cosmos cannot follow a path through them and logs a warning; use ``LoadMode.DBT_MANIFEST`` to keep that order.
+
+Each excluded node is named with a token that matches only that node: ``file:<file>,resource_type:<type>,package:<package>`` for models and seeds, ``<name>,resource_type:<type>,package:<package>`` for snapshots and tests, and ``source:<package>.<source>.<table>`` for sources. A bare name is not enough, because dbt also matches it against the fqn without the package: ``orders`` would also drop ``models/orders/line_items.sql``, a test named ``orders``, and every version of a versioned model. The excluded nodes are rendered with the concrete operator for this watcher mode (``DbtRunLocalOperator`` for ``ExecutionMode.WATCHER``, and the Kubernetes or GKE operator for the other watcher modes). The override is applied on the node that declares it. Downstream nodes that do not declare an override keep the task group's profile, and they run outside the producer, so they lose the watcher speedup.
 
 A test that depends on an excluded node and on a node the producer still builds is not left on that node's test sensor. dbt drops the test when any parent is excluded, so the sensor would wait for a status that never arrives. Cosmos runs that test as its own concrete task and removes it from the producer's test list.
 
@@ -655,7 +657,26 @@ When the producer checks source freshness, the concrete tasks honour the ``fresh
 
 An override on a seed is ignored when ``seed_rendering_behavior`` is ``NONE`` or ``RENDER_ONLY``: no task would run that seed, so the producer keeps building it.
 
-``RenderConfig.selector`` cannot exclude these nodes, because dbt ignores ``--exclude`` when ``--selector`` is set. Cosmos logs a warning and leaves the nodes on the producer, so a DAG that already uses both still imports.
+``RenderConfig.selector`` cannot exclude these nodes, because dbt ignores ``--exclude`` when ``--selector`` is set. Cosmos logs a warning and leaves the nodes on the producer, so a DAG that already uses both still imports. As a workaround, split the project into one ``DbtTaskGroup`` per profile, each with its own ``ProfileConfig`` and a ``RenderConfig`` ``select`` or ``exclude`` that picks its nodes. dbt does not resolve dependencies across the groups, so set the dependencies between them in Airflow:
+
+.. code-block:: python
+
+    with DAG(...):
+        default_models = DbtTaskGroup(
+            group_id="default_models",
+            project_config=project_config,
+            profile_config=default_profile_config,
+            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
+            render_config=RenderConfig(exclude=["tag:restricted"]),
+        )
+        restricted_models = DbtTaskGroup(
+            group_id="restricted_models",
+            project_config=project_config,
+            profile_config=restricted_profile_config,
+            execution_config=ExecutionConfig(execution_mode=ExecutionMode.WATCHER),
+            render_config=RenderConfig(select=["tag:restricted"]),
+        )
+        default_models >> restricted_models
 
 ``TestBehavior.AFTER_ALL`` is unchanged: the single test task uses the task group's profile, as it does in other execution modes. Ephemeral models are not run by the producer, so an override on an ephemeral model does not pull its downstream nodes out of the producer.
 

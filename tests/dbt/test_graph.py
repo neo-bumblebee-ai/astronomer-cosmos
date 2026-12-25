@@ -35,7 +35,6 @@ from cosmos.dbt.graph import (
     LoadMode,
     _normalize_path,
     _relative_dirs,
-    _transitive_downstream,
     parse_dbt_ls_output,
     run_command,
     run_command_with_subprocess,
@@ -3977,14 +3976,6 @@ def test_add_downstream_nodes():
     assert dbt_graph.nodes.get(target_node).downstream == downstream_nodes
 
 
-def test_transitive_downstream_includes_nodes_past_an_intermediate():
-    children = {"A": ["B"], "B": ["C"], "C": []}
-
-    assert _transitive_downstream(children, "A") == ["B", "C"]
-    assert _transitive_downstream(children, "B") == ["C"]
-    assert _transitive_downstream(children, "C") == []
-
-
 def _chain_nodes(length):
     nodes = {}
     for index in range(length):
@@ -4001,26 +3992,58 @@ def _chain_nodes(length):
     return nodes
 
 
-@pytest.mark.parametrize("execution_mode", [ExecutionMode.LOCAL, ExecutionMode.WATCHER])
-def test_load_handles_a_long_chain(execution_mode):
-    """A 3000-model chain must not hit the recursion limit, and only watcher overrides get a closure."""
+def _load_chain(execution_mode, rendered_ids, length=3000):
     dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME))
 
     def load_chain(graph):
-        graph.nodes = _chain_nodes(3000)
-        graph.filtered_nodes = dict(graph.nodes)
+        graph.nodes = _chain_nodes(length)
+        graph.filtered_nodes = {node_id: graph.nodes[node_id] for node_id in rendered_ids}
 
     with patch.object(DbtGraph, "load_via_custom_parser", load_chain):
         dbt_graph.load(method=LoadMode.CUSTOM, execution_mode=execution_mode)
+    return dbt_graph
 
-    first = dbt_graph.filtered_nodes["model.chain.m0"]
-    if execution_mode == ExecutionMode.WATCHER:
-        assert len(first.all_downstream) == 2999
-        assert first.all_downstream[-1] == "model.chain.m2999"
-    else:
-        assert first.all_downstream == []
-    # Nodes without an override never need the closure.
-    assert dbt_graph.filtered_nodes["model.chain.m1"].all_downstream == []
+
+@pytest.mark.parametrize("execution_mode", [ExecutionMode.LOCAL, ExecutionMode.WATCHER])
+def test_load_links_a_long_hidden_chain_to_the_nearest_rendered_ancestor(execution_mode):
+    """Only the ends of a 3000-model chain are rendered. The walk must not recurse, and only runs in watcher modes."""
+    first, last = "model.chain.m0", "model.chain.m2999"
+    dbt_graph = _load_chain(execution_mode, [first, last])
+
+    expected = [first] if execution_mode == ExecutionMode.WATCHER else []
+    assert dbt_graph.filtered_nodes[last].hidden_parents == expected
+    assert dbt_graph.filtered_nodes[first].hidden_parents == []
+
+
+def test_load_skips_hidden_parents_without_a_profile_override():
+    dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME))
+
+    def load_chain(graph):
+        graph.nodes = _chain_nodes(3)
+        graph.nodes["model.chain.m0"].config = {}
+        graph.filtered_nodes = {node_id: graph.nodes[node_id] for node_id in ("model.chain.m0", "model.chain.m2")}
+
+    with patch.object(DbtGraph, "load_via_custom_parser", load_chain):
+        dbt_graph.load(method=LoadMode.CUSTOM, execution_mode=ExecutionMode.WATCHER)
+
+    assert dbt_graph.filtered_nodes["model.chain.m2"].hidden_parents == []
+
+
+def test_load_warns_when_a_hidden_parent_was_not_loaded(caplog):
+    """Under ``LoadMode.DBT_LS`` a node excluded by ``RenderConfig`` is not loaded at all."""
+    dbt_graph = DbtGraph(project=ProjectConfig(dbt_project_path=DBT_PROJECTS_ROOT_DIR / DBT_PROJECT_NAME))
+
+    def load_without_middle(graph):
+        nodes = _chain_nodes(3)
+        nodes.pop("model.chain.m1")
+        graph.nodes = nodes
+        graph.filtered_nodes = dict(nodes)
+
+    with patch.object(DbtGraph, "load_via_custom_parser", load_without_middle):
+        dbt_graph.load(method=LoadMode.CUSTOM, execution_mode=ExecutionMode.WATCHER)
+
+    assert "Cosmos did not load these nodes" in caplog.text
+    assert "model.chain.m1" in caplog.text
 
 
 @pytest.mark.parametrize("copy_dbt_packages", [True, False])
