@@ -43,6 +43,7 @@ except ImportError:
     from airflow.io.path import ObjectStoragePath
 
 from cosmos import cache, settings
+from cosmos._openlineage import merge_datasets, merge_test_run_facets
 from cosmos._utils.importer import load_method_from_module
 from cosmos.cache import (
     _copy_cached_package_lockfile_to_project,
@@ -58,7 +59,12 @@ from cosmos.constants import (
     FILE_SCHEME_AIRFLOW_DEFAULT_CONN_ID_MAP,
     InvocationMode,
 )
-from cosmos.dataset import get_dataset_alias_name, make_dataset_uri_builder
+from cosmos.dataset import (
+    construct_dataset_uri,
+    get_asset_event_extras_from_run_results,
+    get_dataset_alias_name,
+    make_dataset_uri_builder,
+)
 from cosmos.dbt.project import (
     copy_dbt_packages,
     copy_manifest_file_if_exists,
@@ -164,6 +170,8 @@ def _read_target_sources_json(project_root: Path) -> dict[str, Any] | None:
         return None
 
 
+# TODO: Move all the OpenLineage-related code of this module into ``cosmos._openlineage``, in a separate PR.
+
 # The following is related to the ability of Airflow to emit OpenLineage events
 # This will decide if the method `get_openlineage_facets_on_complete` will be called by the Airflow OpenLineage listener or not
 try:
@@ -220,6 +228,9 @@ class AbstractDbtLocalBase(AbstractDbtBase):
     # overwritten, so reject them at instantiation instead.
     _OUTPUT_ONLY_TEMPLATE_FIELDS: tuple[str, ...] = ("compiled_sql", "freshness")
     _process_log_line_callable: Callable[[str, Any], None] | None = None
+    # The project directory of the dbt run whose assets are being emitted. ``register_dataset`` reads the asset event
+    # metadata from it, so ``register_dataset`` and ``_handle_datasets`` keep their signatures for subclasses.
+    _dbt_run_project_dir: Path | None = None
 
     @classmethod
     def _reject_output_only_template_fields(cls, kwargs: dict[str, Any]) -> None:
@@ -864,7 +875,12 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                     context["task_instance"].openlineage_events_completes = self.openlineage_events_completes  # type: ignore[attr-defined]
 
                 if resolve_templated_bool(self.emit_datasets):
-                    self._handle_datasets(context)
+                    # An async run mocks the adapter, so its run results do not describe what the warehouse did.
+                    self._dbt_run_project_dir = None if run_as_async else tmp_dir_path
+                    try:
+                        self._handle_datasets(context)
+                    finally:
+                        self._dbt_run_project_dir = None
 
                 if self.partial_parse:
                     self._update_partial_parse_cache(tmp_dir_path)
@@ -907,6 +923,47 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             return Version(version("openlineage-integration-common")) < Version("1.44.0")
         except (PackageNotFoundError, InvalidVersion):
             return True
+
+    @staticmethod
+    def _openlineage_names_datasets_after_model_name() -> bool:
+        """
+        Return whether the installed ``openlineage-integration-common`` names model datasets after the dbt ``name``.
+
+        1.37.0 and older use the ``name`` of models, seeds and snapshots, which leaves out the version suffix of
+        versioned models and ignores custom aliases; 1.38.0 and later use the ``alias``, which is the relation dbt
+        materializes. An unknown version is treated as using the ``name``.
+        """
+        try:
+            return Version(version("openlineage-integration-common")) < Version("1.38.0")
+        except (PackageNotFoundError, InvalidVersion):
+            return True
+
+    @staticmethod
+    def _name_openlineage_datasets_after_alias(openlineage_processor: Any) -> None:
+        """
+        Make ``openlineage-integration-common`` 1.37.0 or older processor name model datasets after the dbt ``alias``.
+
+        The processor names the dataset of a model, seed or snapshot with the ``name`` of its manifest node, so a
+        versioned model ``stg_users`` materialized as ``stg_users_v1`` gets the dataset ``stg_users`` (#2525). The
+        processor reads the manifest with ``get_dbt_metadata``; this wraps it on the instance so that each of these
+        nodes has its ``alias`` as ``name``. Nodes are matched by ``unique_id``, so several versions of one model keep
+        separate datasets. Sources have no alias and keep their ``name``. The manifest file is not changed.
+        """
+        get_dbt_metadata = openlineage_processor.get_dbt_metadata
+
+        def get_dbt_metadata_with_aliases() -> Any:
+            manifest, *other_metadata = get_dbt_metadata()
+            nodes: dict[str, Any] = {}
+
+            for unique_id, node in manifest.get("nodes", {}).items():
+                if unique_id.startswith(("model.", "seed.", "snapshot.")) and node.get("alias"):
+                    node = {**node, "name": node["alias"]}
+
+                nodes[unique_id] = node
+
+            return {**manifest, "nodes": nodes}, *other_metadata
+
+        openlineage_processor.get_dbt_metadata = get_dbt_metadata_with_aliases
 
     @staticmethod
     def _add_missing_profiles_dir_to_run_results(run_results_path: Any, dbt_command_line: list[str] | None) -> None:
@@ -963,41 +1020,51 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         processor is available (parsing was attempted; individual parse failures are caught and logged), and ``False``
         without doing any work when ``openlineage-integration-common`` is unavailable.
         """
-        DbtLocalArtifactProcessor = self._get_dbt_local_artifact_processor()
-        if DbtLocalArtifactProcessor is None:  # pragma: no cover
-            # Reached only when ``openlineage-integration-common`` is unavailable, which CI always installs.
-            self.log.debug("openlineage-integration-common is unavailable; skipping OpenLineage event parsing.")
-            return False
-
-        # Since openlineage-integration-common relies on the profiles definition, we need to make these newly introduced
-        # environment variables to the library. As of 1.0.0, DbtLocalArtifactProcessor did not allow passing environment
-        # variables as an argument, so we need to inject them to the system environment variables.
-        for key, value in env.items():
-            os.environ[key] = str(value)
-
-        processor_kwargs: dict[str, Any] = dict(
-            producer=OPENLINEAGE_PRODUCER,
-            job_namespace=settings.LINEAGE_NAMESPACE,
-            project_dir=project_dir,
-            profile_name=self.profile_config.profile_name,
-            target=self.profile_config.target_name,
-        )
-        sig = inspect.signature(DbtLocalArtifactProcessor.__init__)
-        if "dbt_command_line" in sig.parameters and dbt_command_line is not None:
-            processor_kwargs["dbt_command_line"] = dbt_command_line
-        openlineage_processor = DbtLocalArtifactProcessor(**processor_kwargs)
-        # Do not raise exception if a command is unsupported, following the openlineage-dbt processor:
-        # https://github.com/OpenLineage/OpenLineage/blob/bdcaf828ebc117e0e5ffc5fab44ff8886eb7836b/integration/common/openlineage/common/provider/dbt/processor.py#L141
-        openlineage_processor.should_raise_on_unsupported_command = False
-        if dbt_runner.is_dbt_v2() and self._openlineage_requires_profiles_dir_in_run_results():
-            self._add_missing_profiles_dir_to_run_results(
-                getattr(openlineage_processor, "run_result_path", None), dbt_command_line
-            )
+        self.openlineage_events_completes = []
         try:
-            events = openlineage_processor.parse()
-            self.openlineage_events_completes = events.completes
+            DbtLocalArtifactProcessor = self._get_dbt_local_artifact_processor()
+            if DbtLocalArtifactProcessor is None:  # pragma: no cover
+                # Reached only when ``openlineage-integration-common`` is unavailable, which CI always installs.
+                self.log.debug("openlineage-integration-common is unavailable; skipping OpenLineage event parsing.")
+                return False
+
+            processor_kwargs: dict[str, Any] = dict(
+                producer=OPENLINEAGE_PRODUCER,
+                job_namespace=settings.LINEAGE_NAMESPACE,
+                project_dir=project_dir,
+                profile_name=self.profile_config.profile_name,
+                target=self.profile_config.target_name,
+            )
+            sig = inspect.signature(DbtLocalArtifactProcessor.__init__)
+            if "dbt_command_line" in sig.parameters and dbt_command_line is not None:
+                processor_kwargs["dbt_command_line"] = dbt_command_line
+            # DbtLocalArtifactProcessor reads environment variables only from ``os.environ``, so set them while parsing.
+            with environ(env):
+                openlineage_processor = DbtLocalArtifactProcessor(**processor_kwargs)
+                # Do not raise exception if a command is unsupported, following the openlineage-dbt processor:
+                # https://github.com/OpenLineage/OpenLineage/blob/bdcaf828ebc117e0e5ffc5fab44ff8886eb7836b/integration/common/openlineage/common/provider/dbt/processor.py#L141
+                openlineage_processor.should_raise_on_unsupported_command = False
+                # Name OL datasets after alias (if openlineage-integration-common < 1.38.0)
+                if self._openlineage_names_datasets_after_model_name():
+                    self._name_openlineage_datasets_after_alias(openlineage_processor)
+                if dbt_runner.is_dbt_v2() and self._openlineage_requires_profiles_dir_in_run_results():
+                    self._add_missing_profiles_dir_to_run_results(
+                        getattr(openlineage_processor, "run_result_path", None), dbt_command_line
+                    )
+                events = openlineage_processor.parse()
+            # Failed and skipped dbt tests are FAIL and ABORT events; older versions may lack these attributes.
+            parsed_events = [
+                *events.completes,
+                *(getattr(events, "fails", None) or []),
+                *(getattr(events, "aborts", None) or []),
+            ]
         except (FileNotFoundError, NotImplementedError, ValueError, KeyError, jinja2.exceptions.UndefinedError):
-            self.log.debug("Unable to parse OpenLineage events", stack_info=True)
+            self.log.debug("Unable to parse OpenLineage events", exc_info=True)
+        except Exception:
+            # Lineage must never fail the task.
+            self.log.warning("Unable to parse OpenLineage events", exc_info=True)
+        else:
+            self.openlineage_events_completes = parsed_events
         return True
 
     def get_datasets(self, source: Literal["inputs", "outputs"]) -> list[Asset]:
@@ -1020,9 +1087,41 @@ class AbstractDbtLocalBase(AbstractDbtBase):
                 uris.append(build_uri(output.namespace, output.name))
         self.log.debug("URIs to be converted to Asset: %s", uris)
 
-        assets = [Asset(uri) for uri in uris]
+        # Several dbt nodes can share a dataset, and the Assets carry only the URI: create each one once.
+        assets = [Asset(uri) for uri in dict.fromkeys(uris)]
 
         return assets
+
+    def _get_outlet_extras(self, project_dir: Path) -> dict[str, dict[str, Any]]:
+        """Asset event ``extra`` of the outlets of this run, by URI, from the dbt ``run_results.json``.
+
+        Like the OpenLineage parsing, this must never fail the task: on any error the assets are emitted without it.
+        """
+        try:
+            node_config = self.extra_context.get("dbt_node_config") or {}
+            materialization = (node_config.get("config") or {}).get("materialized")
+            materializations = {node_config["unique_id"]: materialization} if materialization else None
+            extras_by_relation = get_asset_event_extras_from_run_results(
+                project_dir / "target" / "run_results.json", materializations
+            )
+            outlet_extras = {}
+            for completed in self.openlineage_events_completes:
+                for output in completed.outputs:
+                    extra = extras_by_relation.get(output.name.lower())
+                    if not extra:
+                        self.log.debug(
+                            "No successful dbt run result for %s; its asset event has no metadata.", output.name
+                        )
+                        continue
+                    # Key by the URI Airflow keeps, e.g. ``duckdb:///`` becomes ``duckdb:/``.
+                    uri = Asset(construct_dataset_uri(output.namespace, output.name, warn_uri_migration=False)).uri
+                    outlet_extras[uri] = extra
+        except Exception:
+            self.log.warning(
+                "Unable to read dbt metadata for the asset events; emitting them without it.", exc_info=True
+            )
+            return {}
+        return outlet_extras
 
     def register_dataset(self, new_inlets: list[Asset], new_outlets: list[Asset], context: Context) -> None:
         """
@@ -1034,7 +1133,11 @@ class AbstractDbtLocalBase(AbstractDbtBase):
         """
         from cosmos.dataset import register_dataset_on_task
 
-        register_dataset_on_task(self, list(new_inlets), list(new_outlets), context)
+        project_dir = self._dbt_run_project_dir
+        outlet_extras = (
+            self._get_outlet_extras(project_dir) if project_dir and AIRFLOW_VERSION.major >= 3 and new_outlets else None
+        )
+        register_dataset_on_task(self, list(new_inlets), list(new_outlets), context, outlet_extras)
 
     def get_openlineage_facets_on_complete(self, task_instance: TaskInstance) -> OperatorLineage:
         """
@@ -1059,15 +1162,18 @@ class AbstractDbtLocalBase(AbstractDbtBase):
             self.log.info("Unable to emit OpenLineage events due to lack of data.")
 
         if openlineage_events_completes is not None:
-            for completed in openlineage_events_completes:
-                for input_ in completed.inputs:
-                    if input_ not in inputs:
-                        inputs.append(input_)
-                for output in completed.outputs:
-                    if output not in outputs:
-                        outputs.append(output)
-                run_facets = {**run_facets, **completed.run.facets}
-                job_facets = {**job_facets, **completed.job.facets}
+            events = openlineage_events_completes
+            # Several dbt nodes can share a dataset: report it once.
+            inputs = merge_datasets(input_ for event in events for input_ in event.inputs)
+            outputs = merge_datasets(output for event in events for output in event.outputs)
+            for event in events:
+                # TODO: Per-node facets (e.g. ``sql``, ``dbt_node``) are overwritten when a task covers several dbt
+                #  nodes; how to handle this is still open, especially in WATCHER mode.
+                run_facets = {**run_facets, **event.run.facets}
+                job_facets = {**job_facets, **event.job.facets}
+            test_run_facets = [event.run.facets["test"] for event in events if "test" in event.run.facets]
+            if len(test_run_facets) > 1:
+                run_facets["test"] = merge_test_run_facets(test_run_facets)
         else:
             self.log.info("Unable to emit OpenLineage events due to lack of dependencies or data.")
 
@@ -1163,7 +1269,7 @@ class DbtLocalBaseOperator(AbstractDbtLocalBase, BaseOperator):
 
         AbstractDbtLocalBase.__init__(self, **base_kwargs)
         if AIRFLOW_VERSION.major < _AIRFLOW3_MAJOR_VERSION:
-            if kwargs.get("emit_datasets", True) and settings.enable_dataset_alias:
+            if kwargs.get("emit_datasets", settings.emit_assets) and settings.enable_dataset_alias:
                 from airflow.datasets import Dataset, DatasetAlias
                 from airflow.models.dataset import DatasetAliasModel
 

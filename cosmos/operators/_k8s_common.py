@@ -25,6 +25,7 @@ try:
 except ImportError:
     from airflow.utils.context import context_merge
 
+from cosmos import settings
 from cosmos.airflow._override import CosmosKubernetesPodManager
 from cosmos.airflow.compatibility import AirflowSkipException
 from cosmos.config import ProfileConfig
@@ -417,7 +418,8 @@ CONTEXT_KEY = "context"
 # read/write it. ``init_watcher_producer`` seeds that state; the operator carries the following
 # contract (typed ``Any`` in the helpers, mirroring ``compose_watcher_backup_callbacks``, because
 # the state is populated dynamically rather than declared on the concrete operator classes):
-#   _tests_per_model, _test_results_per_model, _context_holder, _upstream_failure_skipped_ids,
+#   _tests_per_model, _test_results_per_model, _test_warnings_per_model, _context_holder,
+#   _upstream_failure_skipped_ids,
 #   _should_generate_model_uris, _dataset_namespace, _model_outlet_uris, manifest_filepath,
 #   dbt_cmd_flags, profile_config, client, callbacks, log.
 
@@ -425,8 +427,8 @@ CONTEXT_KEY = "context"
 class WatcherK8sCallback(KubernetesPodOperatorCallback):  # type: ignore[misc]
     """K8s pod log callback that parses dbt JSON output and pushes per-model XCom status.
 
-    ``tests_per_model``, ``test_results_per_model``, ``context_holder``, and
-    ``upstream_failure_skipped_ids`` are forwarded by ``CosmosKubernetesPodManager``
+    ``tests_per_model``, ``test_results_per_model``, ``test_warnings_per_model``, ``context_holder``,
+    and ``upstream_failure_skipped_ids`` are forwarded by ``CosmosKubernetesPodManager``
     via its ``callback_extra_kwargs`` and arrive in ``progress_callback`` as ``**kwargs``.
     The ``receives_cosmos_callback_kwargs`` marker opts this callback in to receiving
     them; user-supplied callbacks without the marker are not given these Cosmos-only
@@ -476,12 +478,93 @@ class WatcherK8sCallback(KubernetesPodOperatorCallback):  # type: ignore[misc]
             extra_kwargs,
             tests_per_model=kwargs.get("tests_per_model"),
             test_results_per_model=kwargs.get("test_results_per_model"),
+            test_warnings_per_model=kwargs.get("test_warnings_per_model"),
             # The producer pre-populates model_outlet_uris from the scheduler-side manifest
             # (the pod's manifest isn't reachable from here), so the parser's lazy fill --
             # which needs project_dir -- is a no-op and dataset_namespace is left unset.
             model_outlet_uris=kwargs.get("model_outlet_uris"),
             should_generate_model_uris=kwargs.get("should_generate_model_uris", True),
             upstream_failure_skipped_ids=kwargs.get("upstream_failure_skipped_ids"),
+        )
+
+
+def prepare_producer_for_reentry(operator: Any, context: Context) -> None:
+    """Restore the state ``execute_watcher_producer`` sets up, for a producer resumed from deferral.
+
+    The XCom backup buffer / Variable key live on the TaskInstance object, which is new after a deferral,
+    so they must be re-initialised for ``safe_xcom_push`` and the on-failure flush to keep working.
+    """
+    from cosmos import settings
+
+    _init_xcom_backup(context, persist=settings.enable_watcher_reliable_retry)
+    _populate_producer_model_outlet_uris(operator)
+    operator._upstream_failure_skipped_ids.clear()
+    operator._context_holder[CONTEXT_KEY] = context
+    # The fresh backup buffer has no producer flags; republish them so the persisted backup keeps them.
+    safe_xcom_push(task_instance=context["ti"], key=_PRODUCER_CMD_FLAGS_XCOM_KEY, value=operator.add_cmd_flags())
+
+
+def finalize_producer_reentry(context: Context) -> None:
+    """Delete the XCom backup Variable once a resumed producer finished successfully.
+
+    Mirrors the tail of ``execute_watcher_producer``, which never reaches that point when the task defers.
+    On failure the provider raises before this is called, so the on-failure callback still flushes the backup.
+    """
+    from cosmos import settings
+
+    if settings.enable_watcher_reliable_retry:
+        _delete_xcom_backup(context)
+
+
+def replay_pod_logs_through_callbacks(
+    operator: Any,
+    pod: Any,
+    *,
+    follow: bool = False,
+) -> None:
+    """Replay the producer pod's log through the operator's callbacks, one line at a time.
+
+    In deferrable mode the provider's ``trigger_reentry`` calls ``operator._write_logs`` which logs every
+    line at INFO and never invokes ``progress_callback``. As a result dbt severities are lost and
+    ``WatcherK8sCallback`` never publishes per-model status XCom. This mirrors what the pod manager does
+    on the synchronous path: each line goes to ``progress_callback`` (which logs it at dbt's own level
+    and pushes status XCom).
+
+    The whole log is always replayed (the provider's ``since_time`` is deliberately not accepted): the producer
+    is a fresh instance on re-entry, so skipping already-displayed lines would lose earlier models' statuses
+    and test results. Status XCom pushes are idempotent, so re-reading is safe.
+    """
+    from airflow.providers.cncf.kubernetes.callbacks import ExecutionMode
+    from kubernetes.client.exceptions import ApiException
+    from urllib3.exceptions import HTTPError
+
+    try:
+        raw_logs = operator.client.read_namespaced_pod_log(
+            name=pod.metadata.name,
+            namespace=pod.metadata.namespace,
+            container=operator.base_container_name,
+            follow=follow,
+            timestamps=False,
+            _preload_content=False,
+        )
+        for raw_line in raw_logs:
+            line = raw_line.decode("utf-8", errors="backslashreplace").rstrip("\n")
+            if not line:
+                continue
+            for callback in operator.callbacks:
+                callback.progress_callback(
+                    line=line,
+                    client=operator.client,
+                    mode=ExecutionMode.SYNC,
+                    container_name=operator.base_container_name,
+                    timestamp=None,
+                    pod=pod,
+                    **operator.pod_manager._extra_kwargs_for(callback),
+                )
+    except (HTTPError, ApiException) as e:
+        operator.log.warning(
+            "Reading of logs interrupted with error %r. Set log level to DEBUG for traceback.",
+            e if not isinstance(e, ApiException) else e.reason,
         )
 
 
@@ -513,10 +596,13 @@ def init_watcher_producer(operator: Any, kwargs: dict[str, Any]) -> str:
     task_id: str = kwargs.pop("task_id", PRODUCER_WATCHER_TASK_ID)
     operator._tests_per_model = kwargs.pop("tests_per_model", {})
     operator._test_results_per_model = {}
+    operator._test_warnings_per_model = {}
     # Whether the producer should compute per-model outlet URIs. The producer never emits datasets
     # itself (the consumer sensors do), but it must build the URI map so each consumer can. Wired as
     # an explicit flag by _add_watcher_producer_task.
-    operator._should_generate_model_uris = kwargs.pop("_should_generate_model_uris", kwargs.get("emit_datasets", True))
+    operator._should_generate_model_uris = kwargs.pop(
+        "_should_generate_model_uris", kwargs.get("emit_datasets", settings.emit_assets)
+    )
     # manifest_filepath is threaded through task_args by cosmos.converter (from
     # ProjectConfig.manifest_path). The pod's own target/manifest.json lives inside the container and
     # is not reachable from the scheduler, so this scheduler-side manifest is the only practical
@@ -576,6 +662,7 @@ def build_watcher_pod_manager(operator: Any) -> CosmosKubernetesPodManager:
         callback_extra_kwargs={
             "tests_per_model": operator._tests_per_model,
             "test_results_per_model": operator._test_results_per_model,
+            "test_warnings_per_model": operator._test_warnings_per_model,
             CONTEXT_HOLDER_KEY: operator._context_holder,
             "upstream_failure_skipped_ids": operator._upstream_failure_skipped_ids,
             # _model_outlet_uris is a dict shared by reference; execute_watcher_producer fills
